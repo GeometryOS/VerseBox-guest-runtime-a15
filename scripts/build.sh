@@ -189,9 +189,10 @@ bridge_product() {
         graphics-a15)  printf '%s' bridges/graphics/lib/libGLESv2_emulation.so ;;
         # The project's legacy audio HAL replaces the image's silent stub.
         audio-hal)     printf '%s' bridges/lib/audio.primary.default.so ;;
+        camera)        printf '%s' bridges/bin/camera-provider ;;
     esac
 }
-for bridge in property binder devices guest-log jni-register host-hal graphics-a15 audio-hal; do
+for bridge in property binder devices guest-log jni-register host-hal graphics-a15 audio-hal camera; do
     product=$(bridge_product "$bridge")
     if [ "$FORCE" = 1 ] || [ ! -f "$product" ]; then
         if [ "$bridge" = graphics-a15 ] && [ ! -d third_party/graphics/a9/upstream/goldfish ]; then

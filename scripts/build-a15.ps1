@@ -159,6 +159,7 @@ $native = [ordered]@{
     "bridges/graphics/lib/libGLESv2_emulation.so" = "bridges\build-graphics-a15.sh"
     # Legacy audio HAL that replaces the image's silent stub (routes to audio.sock).
     "bridges/lib/audio.primary.default.so" = "bridges\build-audio-hal.sh"
+    "bridges/bin/camera-provider" = "bridges\build-camera.sh"
 }
 # Pinned host GPU endpoint (prebuilt/arm64/desktop-gpu-host, sha256-checked).
 # The sources and the fetch/build scripts are vendored under third_party/graphics;

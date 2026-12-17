@@ -1,5 +1,75 @@
 # Android 15 客体移植 · 真实进度（开发日志）
 
+## 2026-12-17 · r9 补读请求 FMQ，视频流 0 锁失败取证
+
+- r8 真机（实例 1797478991993，测试相机9，`android15@1.1.1`）：最新照片 `IMG_20261217_121146.jpg` 为 1440x1440、EXIF Orientation 1、内容横置；视频开始录制后取景框静止。provider 日志 5 次 `a15_camera_host_rotation id=0 degrees=0`，以及 704 次 `a15_camera_buffer_write_failed stream=0 format=35 buffer=1..4`；`framework-camera.log` 有 704 次 `Camera2Client: Received recoverable error 5`，`timestamp ... is not increasing` 为 0 次。最新 MP4 视频轨 63 帧、stts 间隔正常、帧大小随时间变化，容器层未见零帧或时间戳断裂。
+- 应用日志显示照片模块走 Camera2 API（`CAM_OneCamera1Opnr: Opening Camera: CameraId{Api2='v0_0',Api1:null}`、`Camera support level: LEGACY_JPEG`），视频模块走 Camera1 legacy API（`CameraBase: Connect camera (legacy API)`）。provider 暴露了请求 metadata FMQ，却只读 `request.settings`，没有按 `fmqSettingsSize` 读取；CameraService 写入队列后会清空 inline settings，因此 Camera2 照片请求中的 `ANDROID_JPEG_ORIENTATION` 未生效，宿主 rotation 保持 0。视频方向由 MediaRecorder 的 `setOrientationHint` 决定，所以视频方向正常，与传感器无关。
+- r9 修改：`CameraAidlProvider.cpp` 读取请求 metadata FMQ，读取失败记录 `a15_camera_settings_read_failed` 并使请求报错；新增 `a15_camera_device`、`a15_camera_stream`、锁失败状态/平面数/fence 数日志；第一次 `AHardwareBuffer_lockPlanes(CPU_WRITE_OFTEN)` 失败后改用 `CPU_WRITE_OFTEN | CPU_READ_OFTEN` 再试并记录 fallback。CI 增加 `a15_camera_settings_fmq` 与 `a15_camera_buffer_lock_fallback` 的 ELF 检查。
+- 产物：provider 456,080 B，SHA-256 `09d04ac8faf562cc1edc9a3e7498e329b7897f62b97a55e163e8ee390e440edb`；prepared 1140 native / 2434 data；`framework-check.dex` 仍为 165,332 B / `5b1a511b0e64a910aef115b559fb2035970ed612c8571ac3bf4eac41d544fb6f`。r9 ROM `_bin/a15/camera-20261217-provider-r9/versebox-android15-1.1.1.zip` 715,414,272 B，SHA-256 `61550bd79b68b8ade66900a338ebd41ed88825c5563d277153ef51c311567a66`，payload `9146ee5068d4ebb187373641eb0828849279a68faa035d756564e0fc5399f31e`；已推送到 24117RK2CC 的 `Download/VerseBox-A15-camera-r9-61550bd7.zip`。CameraPixelsTest 与 CameraHostParamsTest 用 NDK 编译后在实体机运行通过。
+- 未在真机验证，未运行 CI。Camera1 的 thumbnail sizes 数量与 distortionCorrection.availableModes 告警仍在；Camera2 触摸对焦、真实录像内容和音频仍未验证。APK 内嵌 android15 仍是 1.0.1，复测必须用已导入的 `android15@1.1.1`。
+- 下一步单一动作：导入 r9 并新建实例，先拍一张照片确认方向，再进入视频模式录制；若仍失败，读取 `a15_camera_stream`、`a15_camera_buffer_write_failed`（含 `lock_first`、`lock_last`、`planes`、`fences`）、`a15_camera_device`、`a15_camera_host_rotation` 与 `a15_camera_settings_fmq` 行。
+
+## 2026-12-17 · r7 可启动，照片方向/画幅与视频静止已定位，r8 待测
+
+- r7 真机（实例 1797478073767）：相机应用可以启动并进入取景，写入 3 张 1440x1920 JPEG（EXIF Orientation 1），视频模式可进入并生成 1.2 MB MP4。遗留：照片内容横置 90°；照片仍只覆盖画面中央；视频播放画面静止。
+- 证据与根因：provider 日志有 `a15_camera_host_parameter_failed id=0 key=picture-size`、`key=focus-mode`，宿主异常 `java.lang.RuntimeException: setParameters failed`。`HostCameraSession.command(2)` 用 `Camera.Parameters.unflatten()`（会先清空参数表），provider 只发单键所以参数被拒，宿主 picture-size 仍为 4096x3072、焦点模式未生效。照片方向横置是因为 provider 从未把请求的 `ANDROID_JPEG_ORIENTATION` 写给宿主 `rotation`。视频静止是因为预览帧被重复使用：相机日志有 Stream 0/1/2 共 3077/1772/365 次 `timestamp ... is not increasing` 与 852 次 `Camera2Client: Received recoverable error 5`（ERROR_CAMERA_BUFFER）；Camera3Stream 在时间戳不递增时把 buffer 标成 CAMERA_BUFFER_STATUS_ERROR，编码器收不到正常帧。provider 还记录 4 次 `a15_camera_host_error=2`（evicted），待观察。
+- r8 修复：`CameraHostParams.h` 增加 `setParameter()`；provider 向宿主发送完整参数块而非单键更新；拍照前把请求中的 JPEG 方向规范化后写入宿主 `rotation`；`HostCamera::latest()` 返回后消费当前帧，使每个请求等待新的宿主帧、时间戳严格递增；增加 acquire fence 超时、buffer 写失败、rotation、参数失败日志；`CameraHostParamsTest` 覆盖 `setParameter`。宿主 APK 无需重装，已安装的 64b9b86a… 继续使用。
+- 产物：provider 452,720 B，SHA-256 `a9011b1ef6c01b3a6e53f0b508a584e026e0ed3a78a362b37d5b9b1c965fc55c`；prepared 1140 native / 2434 data；`framework-check.dex` 仍为 165,332 B / `5b1a511b0e64a910aef115b559fb2035970ed612c8571ac3bf4eac41d544fb6f`。r8 ROM `_bin/a15/camera-20261217-provider-r8/versebox-android15-1.1.1.zip` 715,412,961 B，SHA-256 `d28293d9f1ceb5a59991b4dc50af674aa9443c5dec0ebde18164b3a6d2bbd44a`，payload `8ef43f804900e295ff27487229b78634d7db0159bb09d1b713b56646c340fe8a`；已推送到 24117RK2CC 的 `Download/VerseBox-A15-camera-focus4.zip`。
+- 未复测，未运行 CI。Camera1 的 thumbnail sizes 数量与 distortionCorrection.availableModes 告警仍在；相机现走 Camera1 legacy 客户端，Camera2 触摸对焦、真实录像内容和音频仍未验证。APK 内嵌 android15 仍是 1.0.1，复测必须用已导入的 `android15@1.1.1`。
+- 下一步单一动作：导入 r8 并新建实例，确认预览对焦、照片真实方向和完整画幅、视频画面随时间变化。
+
+## 2026-12-17 · r6 启动崩溃根因是缺少标准 480p 录像档，r7 待测
+
+- r6 真机（实例 1797477577227，测试相机7）在相机应用启动时循环崩溃，停在启动页。原始异常：`Unable to start activity ComponentInfo{com.android.camera2/com.android.camera.CameraActivity}: java.lang.IllegalArgumentException: Could not find supported video qualities.`，栈在 `CameraActivity.onCreateTasks`（CameraActivity.java:1477）→ `PictureSizeLoader.computePictureSizes` → `SettingsUtil.getNextSupportedVideoQualityIndex`。provider 已正常探测并注册：`a15_camera_probe id=0 picture=1920x1440 focus=continuous-picture`、`id=1 picture=1920x1440 focus=-`、`a15_camera_provider_ready=2`；宿主无崩溃。
+- 根因：应用的 `sVideoQualities` 只查 `2160p/1080p/720p/480p/CIF/QVGA/QCIF`；上一版 media profiles 只有 high/low，所有标准档位 `CamcorderProfile.hasProfile` 都为 false。已给 cameraId 0/1 增加 640x480 H.264/AAC 的 `quality="480p"`，并更新 XML DTD 与 CI 断言。
+- 附带观察：Camera1 初始化已越过 `generated preview size list is empty!!`；仍有 `android.jpeg.availableThumbnailSizes` 数量告警与 `distortionCorrection.availableModes` 缺失告警，非本轮崩溃根因。
+- r7 ROM：`_bin/a15/camera-20261217-provider-r7/versebox-android15-1.1.1.zip` 715,411,910 B，SHA-256 `285da7600d742f624ebb386f63f2b8f614b8b8babed63bdde203891181a648cd`，payload `0ca880f319d06b135a91ebccae1947dc8b884eb0c8ff8db53ea69b67d36f8b75`；已推送到 24117RK2CC 的 `Download/VerseBox-A15-camera-focus3.zip`。provider 未变（`d65a572368eceb93a14888685b9d6ef87355cfe8cd20e28c65ca68c9b5ba891b`），prepared 1140 native / 2434 data，宿主 APK 未变。
+- 未复测，未运行 CI。下一步单一动作：导入 r7 并新建实例，检查相机应用能启动、预览清晰、照片完整、视频模式能连接。
+
+## 2026-12-17 · 相机预览已出，修复对焦、裁剪与视频模式阻塞，r6 待测
+
+- r4 真机结果（实例 1797475729032，测试相机5）：预览显示真实宿主画面，写入 3 张 `Pictures/IMG_*.jpg`，cameraserver 与宿主进程均未再崩溃。仍有三项失败：预览/照片对焦虚；照片只有中央一小块（480x640）；切到视频模式提示无法连接相机。
+- 证据：宿主 `dumpsys media.camera` 的 `picture-size` 是 4096x3072，而客体只声明 640x480 JPEG，Camera2 应用按 640x480 裁剪宿主 JPEG；`framework-camera.log` 的 Camera1 API 初始化仍以 `generated preview size list is empty!!` 失败；镜像 rootfs 没有 `media_profiles_V1_0.xml`，MediaProfiles 默认上限只有 352x288；特征里的 `AF_AVAILABLE_MODES` 只有 OFF，且 provider 从未设置宿主 `focus-mode`。
+- 本轮修复：`CameraAidlProvider.cpp` 启动时打开并关闭每个宿主相机读取 `picture-size-values` / `focus-mode-values`；选择宿主支持的 4:3 尺寸（当前两台均为 1920x1440），同步宿主 `picture-size`、客体 JPEG 流、`ACTIVE_ARRAY_SIZE` 与 crop region，`JPEG_MAX_SIZE` 提到 8 MiB；打开宿主相机后设置其连续对焦（优先 `continuous-picture`），并在 `startPreview` 后发送一次宿主 `autoFocus`；新增 `CameraHostParams.h` 与 `scripts/CameraHostParamsTest.cpp`。`prepare-a15.py` 把 `vendor/media_profiles/media_profiles_V1_0.xml` 落到 prepared 的 `rootfs/vendor/etc/`；工作流增加 media profiles 与宿主参数夹具检查。
+- 产物：provider 445,136 B，SHA-256 `d65a572368eceb93a14888685b9d6ef87355cfe8cd20e28c65ca68c9b5ba891b`；prepared 1140 native / 2434 data；`framework-check.dex` 仍为 165,332 B / `5b1a511b0e64a910aef115b559fb2035970ed612c8571ac3bf4eac41d544fb6f`。r6 ROM `_bin/a15/camera-20261217-provider-r6/versebox-android15-1.1.1.zip` 715,411,895 B，SHA-256 `ef5a259f449618692d97ec961507956553a035c8360bece8566b1a9c1d7cfb00`，payload `f5ea3731777da590f29eb36ff9009040f68348a8fe7bbfd994aabd0a12cf47e9`；已推送到 24117RK2CC 的 `Download/VerseBox-A15-camera-focus2.zip`。宿主 APK 未变（`64b9b86a4eb67c78a8264568c11279bb1e99dfffed0f55cdb5eccc6575104f34`，10:41 已装）。
+- 未复测，未运行 CI。已知未完成：Camera2 触摸对焦尚未暴露，真实录像和音频输入尚未验证；预览帧复用造成 `Camera3-Stream: timestamp ... is not increasing` 重复日志，留待下一轮。APK 内嵌 android15 仍是 1.0.1，复测必须用已导入的 `android15@1.1.1`。
+- 下一步单一动作：导入 r6 ROM 并新建实例，确认预览清晰度、照片完整画面、视频模式能连接。
+
+## 2026-12-17 · 相机第二轮复测：两处崩溃已止，partialResult 修复待测
+
+- 复测（实例 1797475364003，测试相机5，r3）：`a15_camera_provider_ready=2`，CameraService 识别两台设备，Camera2 进入 `startCameraStreamingOps`；此轮没有 cameraserver SIGSEGV，宿主 crash 缓冲没有新的 `HostCameraPreview` 崩溃。随后 `Camera3-Device` 报 `Result is malformed for frame 0: partial_result 0 must be 1 if partial result is not supported`，说明结果已被拒绝、预览还未出帧。
+- 已把 `CaptureResult.partialResult` 设为 1。provider 与 prepared 同名文件 445,136 B，SHA-256 `c4bcec0e1dfede96a94ca4415480287c4ca7908c84078d4ba633176e07f5f186`；`framework-check.dex` 仍 165,332 B / `5b1a511b0e64a910aef115b559fb2035970ed612c8571ac3bf4eac41d544fb6f`。
+- r4 ROM：`_bin/a15/camera-20261217-provider-r4/versebox-android15-1.1.1.zip` 715,407,823 B，SHA-256 `d32cf5adfec2a8fa3b2513b17c9d280277f406ef2c7f83b108dae1969d59e017`，payload `34b450dfe79288422e39a7e746fd026c0f9a4f5bcea0089895c0ab283103f839`；已推送到 24117RK2CC 的 `Download/VerseBox-A15-camera-provider-partial.zip`。宿主 APK 未变（`64b9b86a4eb67c78a8264568c11279bb1e99dfffed0f55cdb5eccc6575104f34`，10:41:04 已装）。
+- 未复测，未运行 CI；Camera1 API 仍因预览列表为空失败。APK 内嵌 android15 仍为 1.0.1，复测必须用已导入的 `android15@1.1.1`。
+- 下一步单一动作：导入 r4，新建实例并打开系统相机，确认预览、拍照与关闭后重开。
+
+## 2026-12-17 · 相机 provider 首测失败定位与修复，待复测
+
+- 真机首测（实例 1797474129598，测试相机3，ROM `android15@1.1.1`）：`a15_camera_provider_ready=2`，CameraService 枚举到 `v0_0`、`v1_1`，Camera2 已完成流配置并启动宿主预览；随后 cameraserver SIGSEGV，`pc=liba15vm-cameraserver.so+0x263bd0`，调用栈在 `processOneCaptureResultLockedT`。根因是 provider 的 `CaptureResult.inputBuffer` 使用 AIDL 默认 `streamId=0`，CameraService 把非 -1 当成真实输入流并解引用空的 `states.inputStream`。宿主进程随后因 `HostCameraPreview.java:44` 的 `SurfaceTexture.updateTexImage` 未捕获异常退出，虚拟机白屏消失。
+- 已修代码：`vendor/native/CameraAidlProvider.cpp` 显式设置 `fmqResultSize=0` 与 `inputBuffer.streamId=-1`；`guest-runtime/src/main/java/io/a10vm/guestruntime/HostCameraPreview.java` 增加关闭状态检查并捕获释放后的 `updateTexImage` 异常。
+- 产物：`bridges/bin/camera-provider` 与 prepared 的 `liba15vm-camera-provider.so` 均 445,136 B，SHA-256 `cfee39282da3746c2b9b41b97da58ecdaf453a2d704e40cb3f4c188ee7b90ad6`；`framework-check.dex` 165,332 B，SHA-256 `5b1a511b0e64a910aef115b559fb2035970ed612c8571ac3bf4eac41d544fb6f`。测试 ROM `_bin/a15/camera-20261217-provider-r3/versebox-android15-1.1.1.zip` 715,407,816 B，SHA-256 `9fcc846ed79ede5df3d4fc806a1132da0ef5a421cd182295dd7f3df8c254fce3`，payload `9f6556221fe13c6a9aa95d6056b9c3fa8e331026fc84f397bac5b7301a6e60fa`，已推送到 24117RK2CC 的 `Download/VerseBox-A15-camera-provider-9fcc846e.zip`。宿主 APK 2,020,149,110 B，SHA-256 `64b9b86a4eb67c78a8264568c11279bb1e99dfffed0f55cdb5eccc6575104f34`，已 `adb install -r -d` 成功（10:41:04）。
+- 未复测，未运行 CI。APK 内嵌的 android15 仍为 `android15@1.0.1`，复测实例必须使用已导入的 `android15@1.1.1`。
+- Camera1 API 两次连接均在 `Camera2-Parameters: generated preview size list is empty!!` 结束，之后应用改用 Camera2；镜像 rootfs 缺少 `media_profiles_V1_0.xml`。Camera1 可用性没有证据，本轮不据此宣称修复。
+- 下一步单一动作：导入 r3 ROM，启动测试相机3或新建实例，打开系统相机确认预览、拍照、关闭后重开。
+
+## 2026-12-17 · AIDL 相机 provider 已交付，待真机验证
+
+- 已构建，未在 CI 验证，未在真机验证：移除客体 `virtual_camera` 的旧相机路径，改由本仓库 AIDL provider 直接使用实例 `camera.sock` 提供预览、YUV、RGBA 与 JPEG 流。旧 Java `A15Camera`、`IVirtualCameraCallback` stub 与 `CameraPixelsTest.java` 已删除，`A15Boot` 不再启动旧相机注册。
+- 变更面：`vendor/native/CameraAidlProvider.cpp`、`vendor/native/CameraPixels.h`、`scripts/CameraPixelsTest.cpp`、`bridges/build-camera.sh`、`vendor/camera/aidl`（AOSP android-15.0.0_r36 相机 AIDL，`BufferUsage.aidl` 两个 64 位移位常量改为等值十进制以避开 SDK aidl 解析溢出）、`vendor/camera/include/system`；`prepare-a15.py` 将 `bridges/bin/camera-provider` 登记为 `virtual-camera` 程序；`build.sh`、`build-a15.ps1`、`.github/workflows/build.yml` 已接入相机构建、缓存键与 prepared 检查。
+- 本机构建产物：`bridges/bin/camera-provider` 445,136 B，SHA-256 `0211c226f9c44c219e659cdc81a8c0dc32f4d4d16e22ba7c9b4a982495155986`；`prepared/jniLibs/arm64-v8a/liba15vm-camera-provider.so` 同名同哈希；`prepared/assets/guest-runtime-a15/framework-check.dex` 165,332 B，SHA-256 `5b1a511b0e64a910aef115b559fb2035970ed612c8571ac3bf4eac41d544fb6f`；prepared 1140 native、2433 data。
+- 测试 ROM：`_bin/a15/camera-20261217-provider-r2/versebox-android15-1.1.1.zip` 715,407,821 B，SHA-256 `e90f30f4346bc63bbb492f8a65324c00e0480251dd28554c77ab6e3558693c12`，ROM key `android15@1.1.1`，payload SHA-256 `17420fae66064e21ffe4e4b8d610a26c1d96a0f0c2c08cc5503f179e6b489ff7`。已推送到 24117RK2CC 的 `Download/VerseBox-A15-camera-provider-e90f30f4.zip` 并复核 SHA；更早的 3f4dd6c5 试验包由本包取代。
+- 待真机验收：导入该 ROM，新建实例并启动系统相机；检查 `framework-virtual-camera.log` 的 `a15_camera_provider_ready=`、`framework-camera.log` 的设备列表与预览，随后验证拍照、关闭释放和再次打开。若失败，取 `a15_camera_host_open_failed`、`a15_camera_buffer_import_failed` 与 `a15_camera_failure` 行。
+- 已知限制：当前只有 640x480 的流配置；宿主 JPEG 字节未被 provider 重编码或实际旋转，JPEG 方向只写入结果元数据；宿主拒绝 `picture-size=640x480` 时照片尺寸可能与流声明不一致。传感器本轮未改，仍为 `NoSensors`。
+
+## 2026-12-17 · AIDL 相机与传感器崩溃归属
+
+- 已验证构建。使用本仓库的 virtual_camera、cameraserver 和 services.jar 回调，按实例连接宿主相机。桥经 build-binder.sh 生成，prepare 完整登记 1140 个原生文件、2433 个数据文件。通过工作流清单检查、NV21 夹具和 pack-rom.py --verify-only。可选的 liba15vm-hal-modules.so 沿用未生成状态。
+- 09:08:35 测试包 `_bin/a15/camera-20261217/versebox-android15-1.0.1.zip`，715,498,396 B，SHA-256 `cfd53c86fb5c8521a2256f57f8b3c48fe40f3a6ff2551572c5d209c1988a2681`，payload `1cff79e875ab47973d312e11ca8de85c7725487a4ce53deb043fa651671161e7`。已推送到 24117RK2CC 的 Download/VerseBox-A15-camera-1cff79e8.zip 并复核 SHA。与内置 1.0.1 的 be2418b4 分开，不改 dist 和现有实例。
+- 关键文件。framework-check.dex 为 174,092 B，SHA-256 `a7dde59bb004cfd88448345cdd876db6f18d8446e11a4c06f0487f63699af11a`。liba15vm-binder-devices.so 为 18,624 B，SHA-256 `93b633ec52c62ac8a52dfb1b3852a070c3620a608ff4fe6c5e26aa93a6fe3583`。
+- 实机失败。09:11:57 的「Android 15 虚拟机(3)」1797469901612 为 1140/1140，framework-check.dex 与测试包摘要一致。服务在 9.55、9.56 秒启动。framework-virtual-camera.log 中 CREATE_VIRTUAL_DEVICE 获准，随后出现 `eglCreateContext: EGL_BAD_CONFIG: no ES 3 support`、`VirtualCameraService: GL_OES_EGL_image_external not supported`。framework-server.log 的 id=0、1 均为 `a15_camera_failure=register`，`a15_camera_registered=0`。framework-camera.log 为 `virtual/0 ready with 0 camera devices`。预览、拍照、释放均未通过，不能用注册空 provider 代替真机取流。09:09 的实例 1797469718279 仍为 1139/1139。
+- 同一实例 framework-host-devices.log 两次返回 `a15_host_devices_hit=getSensorsList count=0`。回查历史记录，在本包 1140 项中只有 libbinder.so 同时匹配文件偏移 0x48e00 的 blr x8、0x5d408 调用 0x48a6c 和 0x5d27c 的调用。0x48dfc 从 x25 所指对象的虚表 +0x80 取 x8。需以新样本核对实际对象、事务和归属。
+- 传感器保留 NoSensors。旧记录把空跳转归因于 linker 的结论需重新取证。BinderDevices.cpp 曾跨 maps 行查找文件名和权限，新版按单行和地址范围匹配，pc 为零时补 lr_map。多行样本已通过，尚未取得非空 HAL 列表下的新现场。未改 linker，未回滚。本轮没有修改已有的 bootanim/bootanimation.zip 工作区变动。
+
 > ## 换会话前先读这 12 行（r163 交接）
 >
 > - **已修复（真机验证）**：AIDA64 能打开。原因是 desktop 渲染器（`liba15vm-desktop-window.so`）现在**由 A15 仓库源码编出**

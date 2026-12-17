@@ -75,30 +75,27 @@ static const char* skipSpaces(const char* cursor) {
 // (real device 2026-10-29: "liba15vm-image-...so+0x36bc8" for a 102,296-byte
 // library), which is exactly the same class of mistake that cost round 67 a
 // whole session (NT_FILE base vs file page). Parse the real offset.
-enum class MapsField { kStart, kEnd, kOffset, kName };
-
 static bool parseMapsLine(const char* line, uintptr_t* start, uintptr_t* end,
                           uintptr_t* offset, const char** name) {
     char* cursor = nullptr;
     *start = strtoul(line, &cursor, 16);
-    if (cursor == nullptr || *cursor != '-') return false;
+    if (cursor == line || *cursor != '-') return false;
     *end = strtoul(cursor + 1, &cursor, 16);
-    // perms
-    cursor = const_cast<char*>(skipSpaces(cursor));
-    cursor = const_cast<char*>(strchr(cursor, ' '));
-    if (cursor == nullptr) return false;
-    // file offset (hex; "00000000" for anonymous mappings)
-    cursor = const_cast<char*>(skipSpaces(cursor));
-    *offset = strtoul(cursor, &cursor, 16);
-    // dev
-    cursor = const_cast<char*>(skipSpaces(cursor));
-    cursor = const_cast<char*>(strchr(cursor, ' '));
-    if (cursor == nullptr) return false;
-    // inode
-    cursor = const_cast<char*>(skipSpaces(cursor));
-    cursor = const_cast<char*>(strchr(cursor, ' '));
-    if (cursor == nullptr) return false;
-    *name = skipSpaces(cursor);
+    if (*cursor != ' ' || *end <= *start) return false;
+    const char* field = skipSpaces(cursor);
+    field += strcspn(field, " \n");
+    if (*field != ' ') return false;
+    field = skipSpaces(field);
+    if (*field == '\n') return false;
+    *offset = strtoul(field, &cursor, 16);
+    if (cursor == field || *cursor != ' ') return false;
+    field = skipSpaces(cursor);
+    for (int i = 0; i < 2; ++i) {
+        size_t length = strcspn(field, " \n");
+        if (!length) return false;
+        field = skipSpaces(field + length);
+    }
+    *name = field;
     return true;
 }
 
@@ -110,13 +107,19 @@ static bool parseMapsLine(const char* line, uintptr_t* start, uintptr_t* end,
 // lookup; the raw value is still printed by the caller.
 static uintptr_t untag(uintptr_t value) { return value & 0x00FFFFFFFFFFFFFFull; }
 
-static const char* mapsLineFor(uintptr_t value) {
+enum class Access { Any, Read, Execute };
+
+static const char* mapsLineFor(uintptr_t value, Access access = Access::Any, size_t bytes = 1) {
     value = untag(value);
     for (const char* line = mapsText; line != nullptr && *line != 0;) {
         const char* next = strchr(line, '\n');
         uintptr_t start = 0, end = 0, offset = 0;
         const char* name = nullptr;
         if (parseMapsLine(line, &start, &end, &offset, &name) && value >= start && value < end) {
+            const char* perms = skipSpaces(line + strcspn(line, " \n"));
+            if (bytes > end - value || strcspn(perms, " \n") < 4) return nullptr;
+            if (access == Access::Read && perms[0] != 'r') return nullptr;
+            if (access == Access::Execute && perms[2] != 'x') return nullptr;
             return line;
         }
         line = next != nullptr ? next + 1 : nullptr;
@@ -131,8 +134,11 @@ static void formatAddress(char* out, size_t outSize, uintptr_t value) {
         uintptr_t start = 0, end = 0, offset = 0;
         const char* name = nullptr;
         if (parseMapsLine(line, &start, &end, &offset, &name) && value >= start && value < end) {
-            const char* slash = strrchr(name, '/');
-            if (slash != nullptr) name = slash + 1;
+            // mapsText 包含全部映射，只能在命中的这一行查找文件名。
+            const char* limit = next != nullptr ? next : mapsText + mapsLength;
+            for (const char* p = limit; p > name; --p) {
+                if (p[-1] == '/') { name = p; break; }
+            }
             size_t nameLength = strcspn(name, " \n");
             if (nameLength == 0) { name = "[anon]"; nameLength = 6; }
             snprintf(out, outSize, "%.*s+0x%lx", static_cast<int>(nameLength), name,
@@ -229,6 +235,16 @@ static void crashHandler(int sig, siginfo_t* info, void* context) {
     // "value -> module+offset" reduction by hand is on this one line.
     cursor = buffer;
     const char* pcLine = mapsLineFor(pc);
+    if (pc == 0 && lr >= 4) {
+        const char* call = mapsLineFor(lr - 4);
+        if (call != nullptr) {
+            written = snprintf(buffer, sizeof(buffer), "A9VM bdev lr_map %.*s\n",
+                               static_cast<int>(strcspn(call, "\n")), call);
+            if (written > 0 && written < static_cast<int>(sizeof(buffer))) {
+                write(2, buffer, static_cast<size_t>(written));
+            }
+        }
+    }
     if (pcLine == nullptr) {
         written = snprintf(cursor, remaining(cursor, end), "A9VM bdev map <none>\n");
     } else {
@@ -285,8 +301,7 @@ static void crashHandler(int sig, siginfo_t* info, void* context) {
     for (int index = 0; index < 2; ++index) {
         const char* name = index == 0 ? "x0" : "x19";
         uintptr_t object = uc->uc_mcontext.regs[index == 0 ? 0 : 19];
-        const char* objectLine = mapsLineFor(object);
-        if (objectLine == nullptr || strchr(objectLine, 'r') == nullptr) continue;
+        if (!mapsLineFor(object, Access::Read, sizeof(uintptr_t))) continue;
         uintptr_t vptr = 0;
         memcpy(&vptr, reinterpret_cast<void*>(object), sizeof(vptr));
         char resolved[192];
@@ -297,8 +312,7 @@ static void crashHandler(int sig, siginfo_t* info, void* context) {
             if (static_cast<size_t>(written) < remaining(cursor, end)) cursor += written;
             else { cursor = end; break; }
         }
-        const char* slotLine = mapsLineFor(vptr + 0x28);
-        if (slotLine == nullptr || strchr(slotLine, 'r') == nullptr) continue;
+        if (!mapsLineFor(vptr + 0x28, Access::Read, sizeof(uintptr_t))) continue;
         uintptr_t slot = 0;
         memcpy(&slot, reinterpret_cast<void*>(vptr + 0x28), sizeof(slot));
         char slotResolved[192];
@@ -329,6 +343,7 @@ static void crashHandler(int sig, siginfo_t* info, void* context) {
     for (int frame = 0; frame < 16; ++frame) {
         if (fp < sp || fp - sp > (1u << 21) || (fp & 7u) != 0) break;
         uintptr_t pair[2];
+        if (!mapsLineFor(fp, Access::Read, sizeof(pair))) break;
         memcpy(pair, reinterpret_cast<void*>(fp), sizeof(pair));
         appendAddress(&cursor, end, pair[1]);
         if (pair[0] <= fp) break;
@@ -356,12 +371,10 @@ static void crashHandler(int sig, siginfo_t* info, void* context) {
     }
     for (int index = 0; index < 128; ++index) {
         uintptr_t slot = sp + static_cast<uintptr_t>(index) * 8;
-        const char* slotLine = mapsLineFor(slot);
-        if (slotLine == nullptr || strchr(slotLine, 'r') == nullptr) break;
+        if (!mapsLineFor(slot, Access::Read, sizeof(uintptr_t))) break;
         uintptr_t value = 0;
         memcpy(&value, reinterpret_cast<void*>(slot), sizeof(value));
-        const char* valueLine = mapsLineFor(value);
-        if (valueLine == nullptr || strstr(valueLine, "r-xp") == nullptr) continue;
+        if (!mapsLineFor(value, Access::Execute)) continue;
         char resolved[192];
         formatAddress(resolved, sizeof(resolved), value);
         written = snprintf(cursor, remaining(cursor, end), " %d:%s", index, resolved);

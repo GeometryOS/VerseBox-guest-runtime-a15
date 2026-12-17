@@ -1,0 +1,12 @@
+# repository tag subtree destination
+# hardware/interfaces camera AIDL and metadata headers at the Redroid 15 tag.
+# BufferUsage.aidl replaces two shift expressions with the same decimal values:
+# FRONT_BUFFER = 4294967296L and VENDOR_MASK_HI = 281474976710655L.
+hardware/interfaces android-15.0.0_r36 camera/device/aidl aidl
+hardware/interfaces android-15.0.0_r36 camera/provider/aidl aidl
+hardware/interfaces android-15.0.0_r36 camera/common/aidl aidl
+hardware/interfaces android-15.0.0_r36 camera/metadata/aidl aidl
+hardware/interfaces android-15.0.0_r36 graphics/common/aidl aidl
+hardware/interfaces android-15.0.0_r36 common/aidl aidl
+hardware/interfaces android-15.0.0_r36 common/fmq/aidl aidl
+system/media android-15.0.0_r36 camera/include/system include

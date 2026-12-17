@@ -162,6 +162,9 @@ PROGRAM_FILES = [
     # binary, not a ROM binary, because the image ships the vibrator client
     # stack and the legacy HMI module but no vibrator service.
     ("host-devices", BRIDGES / "bin" / "host-devices", "liba15vm-host-devices.so"),
+    # Camera provider. It replaces the image's virtual_camera so the guest camera
+    # stream comes from the instance host socket instead of an EGL-based service.
+    ("virtual-camera", BRIDGES / "bin" / "camera-provider", "liba15vm-camera-provider.so"),
 ]
 
 PLATFORM_LIBRARIES = {
@@ -295,6 +298,7 @@ A15_PROGRAMS = {
     # AID_AUDIOSERVER=1041 / AID_AUDIO=1005.
     "audio-hal": "vendor/bin/hw/android.hardware.audio.service",
     "cameraserver": "system/bin/cameraserver",
+    "virtual-camera": "system/bin/virtual_camera",
     "dex2oat64": APEX_ART + "/bin/dex2oat64",
     # Stage-5 gate 8. The A15 image still carries HIDL 2.1 composer and HIDL 2.0
     # allocator service binaries (verified: vendor/bin/hw/...@2.1-service needs
@@ -1113,6 +1117,22 @@ def main():
         print("prepare-a15: bootanimation.zip missing, UI-0 disabled: "
               + str(bootanim_source), file=sys.stderr)
 
+    # 8.0a Guest media profiles.
+    # The image carries media_profiles_V1_0.dtd but no XML. MediaProfiles then
+    # falls back to 352x288 H.263 defaults, so Camera1 rejects the guest's
+    # 640x480 stream and the camera app's video module cannot connect. Stage
+    # explicit 640x480 H.264/AAC profiles for both virtual cameras.
+    media_profiles_source = A15 / "vendor" / "media_profiles" / "media_profiles_V1_0.xml"
+    media_profiles_asset = ASSET_PREFIX + "rootfs/vendor/etc/media_profiles_V1_0.xml"
+    media_profiles_file = OUT / "assets" / media_profiles_asset
+    media_profiles_file.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(media_profiles_source, media_profiles_file)
+    data[media_profiles_asset] = {"name": media_profiles_asset,
+                                  "bytes": media_profiles_file.stat().st_size,
+                                  "sha256": digest(media_profiles_file),
+                                  "mode": 0o644}
+    directories.add("vendor/etc")
+
     # 8.0b MIME database (round 89) -- the /system/etc route is DISPROVEN.
     #
     # Screenshots failed with "Unsupported MIME type image/png" from
@@ -1403,6 +1423,7 @@ def main():
         "media": False,
         "installer": True,
         "dexoptShim": False,
+        # 此开关专用于等待旧版 HIDL provider，AIDL 相机由 services 启动
         "camera": False,
         # The project graphics layer (EGL/GLES/gralloc/hwcomposer + HAL module
         # indirection) only exists once bridges/build-graphics-a15.sh has run;
@@ -1521,6 +1542,10 @@ def main():
             # this list is what the host uses, and it must happen before the server
             # reaches DeviceStateManagerService.
             {"role": "sensorservice", "logical": "sensorservice", "uid": "1000", "gid": "1000",
+             "preload": "liba15vm-binder-devices.so"},
+            {"role": "virtual-camera", "logical": "virtual-camera", "uid": "1000", "gid": "1000",
+             "preload": "liba15vm-binder-devices.so"},
+            {"role": "camera", "logical": "cameraserver", "uid": "1047", "gid": "1005",
              "preload": "liba15vm-binder-devices.so"},
             # artd 的启动参数不能带 ART 的 -X 选项：artd 自己的 argv 解析器只认
             # --dump-only / --class-loader-context=… 这类 artd 选项，传 -Ximage 会被它

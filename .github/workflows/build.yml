@@ -112,7 +112,7 @@ jobs:
             bridges/bin
             bridges/obj
             bridges/graphics
-          key: a15-native-${{ runner.os }}-${{ hashFiles('runtime/*.sh', 'runtime/*.py', 'runtime/fetch-a15-sources.sh', 'bridges/**', 'vendor/native/**', 'third_party/graphics/**', 'vendor/graphics/sources.txt') }}
+          key: a15-native-${{ runner.os }}-${{ hashFiles('runtime/*.sh', 'runtime/*.py', 'runtime/fetch-a15-sources.sh', 'bridges/**', 'vendor/native/**', 'vendor/camera/**', 'vendor/fmq/**', 'vendor/hidl/**', 'third_party/graphics/**', 'vendor/graphics/sources.txt') }}
 
       # Default order of sh scripts/build.sh: image -> rootfs -> APEX -> runtime -> bridges
       # -> prepared -> **ROM package (dist/)** -> (build APK only if app project exists).
@@ -134,8 +134,45 @@ jobs:
               path = pathlib.Path("prepared/jniLibs/arm64-v8a") / entry["name"]
               assert path.is_file(), "missing " + str(path)
               assert path.stat().st_size == entry["bytes"], "size mismatch: " + str(path)
+          profile = m["runtimeProfile"]
+          services = {item["role"]: item["logical"] for item in profile["services"]}
+          assert not profile["camera"], "AIDL camera must not launch the legacy HIDL provider"
+          for role, logical in (("virtual-camera", "virtual-camera"), ("camera", "cameraserver")):
+              assert services[role] == logical
+              entry = next(item for item in files if item["logical"] == logical)
+              elf = (pathlib.Path("prepared/jniLibs/arm64-v8a") / entry["name"]).read_bytes()
+              assert elf[:6] == b"\x7fELF\x02\x01" and elf[18:20] == b"\xb7\0", logical
+              if role == "virtual-camera":
+                  assert entry["source"] == "project-a15", entry
+                  assert b"a15_camera_provider_ready" in elf
+                  assert b"a15_camera_host_open_failed" in elf
+                  assert b"a15_camera_buffer_import_failed" in elf
+                  assert b"a15_camera_settings_fmq" in elf
+                  assert b"a15_camera_buffer_lock_fallback" in elf
+          assets = manifest.parent / "guest-runtime-a15"
+          assert "config.disable_cameraservice=false" in (assets / "guest.prop").read_text().splitlines()
+          dex = (assets / "framework-check.dex").read_bytes()
+          assert b"Lio/a10vm/guest/A15Camera;" not in dex
+          assert b"IVirtualCameraCallback$Stub;" not in dex
+          media_profiles = assets / "rootfs/vendor/etc/media_profiles_V1_0.xml"
+          assert media_profiles.is_file(), "media profiles missing"
+          profiles = media_profiles.read_text()
+          assert 'quality="480p"' in profiles and 'width="640"' in profiles
+          assert 'name="h264"' in profiles and 'name="aac"' in profiles
           print("prepared ok: %d native, %d data" % (len(files), len(m["data"])))
           PY
+
+      - name: Check NV21 frame layout and plane conversion
+        run: |
+          set -e
+          c++ -std=c++17 -I vendor/native scripts/CameraPixelsTest.cpp -o "$RUNNER_TEMP/camera-pixels-test"
+          "$RUNNER_TEMP/camera-pixels-test"
+
+      - name: Check host camera parameter parsing
+        run: |
+          set -e
+          c++ -std=c++17 -I vendor/native scripts/CameraHostParamsTest.cpp -o "$RUNNER_TEMP/camera-host-params-test"
+          "$RUNNER_TEMP/camera-host-params-test"
 
       # Run the ROM package self-check again: do not use "the packing script said success" as proof (docs/rom-package/05 §6).
       - name: Verify ROM package
