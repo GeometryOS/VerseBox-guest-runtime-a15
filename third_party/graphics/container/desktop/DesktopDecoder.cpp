@@ -31,7 +31,8 @@ const EGLint configAttributes[] = {EGL_BUFFER_SIZE, EGL_ALPHA_SIZE, EGL_BLUE_SIZ
     EGL_COLOR_BUFFER_TYPE, EGL_RENDERABLE_TYPE, EGL_CONFORMANT};
 }
 
-DesktopDecoder::DesktopDecoder(GpuBackend& backend) : backend_(backend) {
+DesktopDecoder::DesktopDecoder(GpuBackend& backend, const std::string& renderer)
+    : backend_(backend), renderer_(renderer) {
     checksum_.setVersion(1);
     current_ = this;
     initializeGL();
@@ -134,6 +135,16 @@ void DesktopDecoder::initializeRC() {
         return copyString(eglQueryString(current_->backend_.display(), name), output, bytes);
     };
     rc_.rcGetGLString = [](EGLenum name, void* output, EGLint bytes) -> EGLint {
+        const auto& model = current_->renderer_;
+        if (!model.empty()) {
+            if (name == GL_RENDERER) return copyString(model.c_str(), output, bytes);
+            if (name == GL_VENDOR) {
+                const char* vendor = model.rfind("Mali-", 0) == 0 ? "ARM" :
+                        model.rfind("PowerVR ", 0) == 0 ? "Imagination Technologies" :
+                        model.rfind("Tegra ", 0) == 0 ? "Nvidia" : "Qualcomm";
+                return copyString(vendor, output, bytes);
+            }
+        }
         if (name == GL_VERSION) return copyString("OpenGL ES 2.0 A10VM", output, bytes);
         if (name == GL_SHADING_LANGUAGE_VERSION) return copyString("OpenGL ES GLSL ES 1.00 A10VM", output, bytes);
         if (name == GL_EXTENSIONS) return copyString(

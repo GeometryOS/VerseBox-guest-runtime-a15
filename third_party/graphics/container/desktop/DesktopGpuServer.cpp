@@ -3,6 +3,7 @@
 #include "DesktopProtocol.h"
 #include "DesktopThread.h"
 #include <cerrno>
+#include <fcntl.h>
 #include <csignal>
 #include <cstdio>
 #include <memory>
@@ -48,6 +49,18 @@ void desktop_gpu_trace(const char* format, ...) {
 
 DesktopGpuServer::DesktopGpuServer(const std::string& path, const desktopdisplay::Mode& display)
     : path_(path), backend_(display.width, display.height, true, display.density, display.refreshHz) {
+    // One immutable profile per window, shared by its decoder threads.
+    const int profile = open((path_ + ".renderer").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (profile >= 0) {
+        char model[64];
+        const ssize_t size = read(profile, model, sizeof(model));
+        close(profile);
+        if (size > 0 && size < static_cast<ssize_t>(sizeof(model))) {
+            std::string value(model, size);
+            if (value.rfind("Adreno (TM) ", 0) == 0 || value.rfind("Mali-", 0) == 0 ||
+                    value.rfind("PowerVR ", 0) == 0 || value.rfind("Tegra ", 0) == 0) renderer_ = value;
+        }
+    }
     listener_ = listenLocal(path_);
     desktop_gpu_trace_path(path_.c_str());
     if (chmod(path_.c_str(), 0600) < 0) {
@@ -211,7 +224,7 @@ void DesktopGpuServer::client(int fd, pid_t process, int processDescriptor) {
     try {
         stream.reset(new SocketStream(fd, 64 * 1024, 0, true));
         desktopgl::handshake(*stream, false);
-        DesktopDecoder decoder(backend_);
+        DesktopDecoder decoder(backend_, renderer_);
         while (!closing_ && decoder.next(*stream)) { }
     } catch (const std::exception& error) {
         pollfd ended{processDescriptor, POLLIN, 0};

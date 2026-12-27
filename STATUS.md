@@ -1,5 +1,13 @@
 # Android 15 客体移植 · 真实进度（开发日志）
 
+## 2026-12-27 共享宿主窗口的 GPU 信息
+
+- 扩充型号后的渲染器为 6354832 字节，SHA-256 为 `f0a3670e1f764918bccb2093c184135eec021440ae96913f5de4bd40fd2bb31e`。构建记录为宿主工作区的 `_bin/a15/scratch/privacy-renderer36.log`。原始型号和新增型号均由宿主按窗口选择。
+- 已验证：桌面渲染器按窗口读取 GPU 标识，源码构建产物 `liba15vm-desktop-window.so` 为 6353968 字节，SHA-256 前缀 `3e56b8c03325`。固定提交应用客户端补丁后，四个源文件与本地构建输入一致。
+- 未验证：Android 15 与 Android 10 同时使用不同 GPU 配置时的 GL 查询结果、桌面启动和画面回归。未变更客体系统、相机提供方与 ROM 发布物。
+- 回滚：无。保持原有驱动、编解码协议和默认透传。
+- 下一步：由维护者在指定实体机手动启动一台 Android 15 实例，核对该实例启动记录。
+
 ## 2026-12-17 · r9 补读请求 FMQ，视频流 0 锁失败取证
 
 - r8 真机（实例 1797478991993，测试相机9，`android15@1.1.1`）：最新照片 `IMG_20261217_121146.jpg` 为 1440x1440、EXIF Orientation 1、内容横置；视频开始录制后取景框静止。provider 日志 5 次 `a15_camera_host_rotation id=0 degrees=0`，以及 704 次 `a15_camera_buffer_write_failed stream=0 format=35 buffer=1..4`；`framework-camera.log` 有 704 次 `Camera2Client: Received recoverable error 5`，`timestamp ... is not increasing` 为 0 次。最新 MP4 视频轨 63 帧、stts 间隔正常、帧大小随时间变化，容器层未见零帧或时间戳断裂。

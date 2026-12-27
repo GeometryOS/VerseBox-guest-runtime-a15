@@ -29,6 +29,7 @@ private:
     // 由构造函数初始化——不能用默认成员初始化器：那里拿不到构造参数。
     GpuBackend backend_;
     std::string path_, error_;
+    std::string renderer_;
     int listener_ = -1;
     int wake_ = -1;
     std::atomic<bool> closing_{false};

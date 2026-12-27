@@ -5,14 +5,16 @@
 #include "renderControl_dec.h"
 #include <map>
 #include <set>
+#include <string>
 
 class DesktopDecoder {
 public:
-    explicit DesktopDecoder(GpuBackend& backend);
+    explicit DesktopDecoder(GpuBackend& backend, const std::string& renderer = {});
     bool next(SocketStream& stream);
 private:
     static thread_local DesktopDecoder* current_;
     GpuBackend& backend_;
+    const std::string renderer_;
     gl2_decoder_context_t gl_{};
     renderControl_decoder_context_t rc_{};
     ChecksumCalculator checksum_;
