@@ -33,6 +33,7 @@ final class GuestCapabilities {
             sensorFeatures.put(4, "gyroscope"); sensorFeatures.put(5, "light");
             sensorFeatures.put(6, "barometer"); sensorFeatures.put(8, "proximity");
             sensorFeatures.put(12, "relative_humidity"); sensorFeatures.put(13, "ambient_temperature");
+            sensorFeatures.put(18, "stepdetector"); sensorFeatures.put(19, "stepcounter");
             for (int i = 0; i < types.length(); i++) {
                 String suffix = sensorFeatures.get(types.getInt(i));
                 if (suffix == null) continue;

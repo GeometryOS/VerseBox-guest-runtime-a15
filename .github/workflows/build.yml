@@ -112,7 +112,7 @@ jobs:
             bridges/bin
             bridges/obj
             bridges/graphics
-          key: a15-native-${{ runner.os }}-${{ hashFiles('runtime/*.sh', 'runtime/*.py', 'runtime/fetch-a15-sources.sh', 'bridges/**', 'vendor/native/**', 'vendor/camera/**', 'vendor/fmq/**', 'vendor/hidl/**', 'third_party/graphics/**', 'vendor/graphics/sources.txt') }}
+          key: a15-native-${{ runner.os }}-${{ hashFiles('runtime/*.sh', 'runtime/*.py', 'runtime/fetch-a15-sources.sh', 'bridges/**', 'vendor/binder/**', 'vendor/native/**', 'vendor/camera/**', 'vendor/fmq/**', 'vendor/hidl/**', 'third_party/graphics/**', 'vendor/graphics/sources.txt') }}
 
       # Default order of sh scripts/build.sh: image -> rootfs -> APEX -> runtime -> bridges
       # -> prepared -> **ROM package (dist/)** -> (build APK only if app project exists).
@@ -149,6 +149,15 @@ jobs:
                   assert b"a15_camera_buffer_import_failed" in elf
                   assert b"a15_camera_settings_fmq" in elf
                   assert b"a15_camera_buffer_lock_fallback" in elf
+          assert "sensorservice" not in services and "sensorservice" not in services.values(), "SystemServer owns SensorService"
+          assert not any(entry["logical"] == "sensorservice" for entry in files)
+          host = next(item for item in files if item["logical"] == "host-devices")
+          assert host["source"] == "project-a15"
+          hal = (pathlib.Path("prepared/jniLibs/arm64-v8a") / host["name"]).read_bytes()
+          assert hal == pathlib.Path("bridges/bin/host-devices").read_bytes()
+          assert b"a15_sensors_first_event" in hal and b"a15_sensors_activate=" in hal
+          broker = next(item for item in files if item["logical"] == "binder-broker")
+          assert (pathlib.Path("prepared/jniLibs/arm64-v8a") / broker["name"]).read_bytes() == pathlib.Path("bridges/bin/binder-broker").read_bytes()
           assets = manifest.parent / "guest-runtime-a15"
           assert "config.disable_cameraservice=false" in (assets / "guest.prop").read_text().splitlines()
           dex = (assets / "framework-check.dex").read_bytes()
@@ -161,6 +170,14 @@ jobs:
           assert 'name="h264"' in profiles and 'name="aac"' in profiles
           print("prepared ok: %d native, %d data" % (len(files), len(m["data"])))
           PY
+
+      - name: Check queued callbacks and sensor samples
+        run: |
+          set -e
+          c++ -std=c++17 -I vendor/native -I vendor/binder/native scripts/SensorContractTest.cpp \
+            vendor/binder/native/{Broker,BrokerCleanup,BrokerDispatch,BrokerNodeReclaim,BrokerObjects,BrokerTransactions,Wire,TransactionLayout}.cpp \
+            -o "$RUNNER_TEMP/sensor-contract-test"
+          "$RUNNER_TEMP/sensor-contract-test"
 
       - name: Check NV21 frame layout and plane conversion
         run: |

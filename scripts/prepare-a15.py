@@ -236,7 +236,7 @@ A15_PROGRAMS = {
     #     at com.android.server.audio.AudioService.<init>(AudioService.java:1490)
     # -32 is DEAD_OBJECT: no process registered "media.audio_flinger". init starts
     # audioserver on a real device; this runtime has no init, so the host launches
-    # the ROM binary with the same shape as artd/sensorservice (see
+    # the ROM binary with the same shape as artd (see
     # runtimeProfile.services, where audioserver is registered as a service and
     # *before* SystemServer starts). The image ships the binary
     # (2,881,912 B) plus its init rc (system/etc/init/audioserver.rc).
@@ -352,13 +352,6 @@ A15_PROGRAMS = {
     # so this is the same launch-the-ROM-binary shape as power/system-suspend/health,
     # not a placeholder.
     "stats": APEX_STATSD + "/bin/statsd",
-    # Round 72d: DeviceStateManagerService (right after StartInputManagerService)
-    # blocks in ServiceManagerCppClient::waitForService("sensorservice") and the
-    # image ships the sensorservice binary but nothing launches it: init does that
-    # on a real device. The HAL it talks to is this project's AIDL
-    # android.hardware.sensors.ISensors/default (HostDevicesA15.cpp), so the ROM
-    # binary registers "sensorservice" instead of waiting for a HIDL HAL.
-    "sensorservice": "system/bin/sensorservice",
     # Round 72f: UpdatePackagesIfNeeded (right after ArtManagerLocal) calls
     # ArtService.onBoot -> dexopt, and Android 15 executes dexopt in the artd
     # daemon: the main thread stops there while the log repeats
@@ -1537,12 +1530,8 @@ def main():
             # not need the `log` group to answer the "stats" AIDL name.
             {"role": "stats", "logical": "stats", "uid": "1066", "gid": "1066",
              "preload": "liba15vm-binder-devices.so"},
-            # init.rc for this ROM binary is "service sensorservice
-            # /system/bin/sensorservice" with user/group system. The launch order in
-            # this list is what the host uses, and it must happen before the server
-            # reaches DeviceStateManagerService.
-            {"role": "sensorservice", "logical": "sensorservice", "uid": "1000", "gid": "1000",
-             "preload": "liba15vm-binder-devices.so"},
+            # SystemServer starts native SensorService against the AIDL HAL.
+            # A second owner can replace the Binder entry without owning its event queue.
             {"role": "virtual-camera", "logical": "virtual-camera", "uid": "1000", "gid": "1000",
              "preload": "liba15vm-binder-devices.so"},
             {"role": "camera", "logical": "cameraserver", "uid": "1047", "gid": "1005",

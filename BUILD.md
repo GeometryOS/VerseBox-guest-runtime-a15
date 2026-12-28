@@ -214,7 +214,7 @@ Linux/Git Bash `sh guest-runtime-a15/scripts/build.sh`；已有产物的阶段�
 | libc / libdl | `sh runtime/build-libc.sh` | `runtime/build/lib/libc.so`、`libdl.so` |
 | libm | `sh runtime/build-libm.sh` | `runtime/build/lib/libm.so` |
 | 属性桥 | `sh bridges/build-property.sh` | `bridges/lib/liba15vm-property-client.so` |
-| Binder 桥 | `sh bridges/build-binder.sh` | `bridges/lib/liba15binder.so` |
+| Binder 桥 | `sh bridges/build-binder.sh` | `bridges/lib/liba15binder.so`、`bridges/lib/liba15vm-binder-devices.so`、`bridges/bin/binder-broker` |
 | 设备桥 | `sh bridges/build-devices.sh` | `bridges/lib/liba15vm-guest-devices.so` |
 | guest 日志 | `sh bridges/build-guest-log.sh` | `bridges/lib/liba15vm-guest-log.so` |
 | JNI 注册 | `sh bridges/build-jni-register.sh` | `bridges/lib/liba15vm-jni-register.so` |
@@ -229,6 +229,14 @@ Linux/Git Bash `sh guest-runtime-a15/scripts/build.sh`；已有产物的阶段�
 | ROM 包（新格式） | `python rom/pack-rom.py --prepared prepared` | `dist/versebox-android15-<ver>.zip`（客体 .so 在 `payload/lib/`） |
 | APK 侧旧格式 payload | `python rom/stage-apk-payload.py --prepared prepared --out prepared-apk` | `prepared-apk/`（客体 .so 在 `assets/guest-runtime-a15/lib/`，`jniLibs/` 为空） |
 | APK | `gradlew :app:assembleDebug`（消费 `prepared-apk`） | `app/build/outputs/apk/debug/app-debug.apk` |
+
+**传感器链路的增量构建**。首次切换到支持非空传感器列表的源码时，在已构建过的目录内依次运行 `sh bridges/build-binder.sh` 和 `sh bridges/build-host-hal.sh`，再执行 `sh scripts/build.sh --skip-apk`。增量脚本按产物是否存在决定复用，单独重新生成清单会沿用旧代理和旧 HAL。全新目录按正常入口构建即可。CI 缓存覆盖 `vendor/binder` 与 `vendor/native`，校验准备目录中两个 ELF 的实际字节，并在 Linux 上运行 `scripts/SensorContractTest.cpp`。
+
+Android 15 由 SystemServer 的 `StartNativeSensorService` 启动传感器服务。`runtimeProfile.services` 不可再启动独立的 `system/bin/sensorservice`。导入完整 ZIP 后，在同一次冷启动内核对以下记录。
+
+1. `framework-server.log` 中原生服务启动成功，`framework-manager.log` 无同名服务被不同进程重新注册的警告。
+2. `framework-host-devices.log` 中 HAL 正常初始化，订阅后出现事件。重连时核对服务进程，防止事件队列和应用绑定分属两个服务。
+3. 应用随手机转动持续更新，退出后撤销多出的订阅。枚举、首个事件和系统自动旋转均不能单独证明第三方应用收到数据。
 
 > Windows 上原生阶段用 **Git Bash**（`build-a15.ps1` 自动探测 PATH、
 > `%ProgramFiles%\Git`、`D:\Program\Git`、`C:\msys64`）+ NDK 29。

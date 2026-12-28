@@ -158,6 +158,12 @@ int Broker::transact(uint64_t id, Packet packet) {
         if (!reply && callId) calls.erase(callId);
         return status;
     }
+    // A queued call outlives the sender's handle. Keep its local Binder alive
+    // until the receiver releases the transaction buffer, including oneway calls.
+    if (targetNode && targetNode != contextNode) {
+        adjust(targetNode, true, 1);
+        buffer.references.push_back({targetNode, 0, true});
+    }
     destination.bufferBytes += bytes;
     if (!reply && callId) connection.outgoing.push_back(callId);
     buffer.id = bufferId;

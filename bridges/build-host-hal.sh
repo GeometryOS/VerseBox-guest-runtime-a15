@@ -4,7 +4,7 @@
 #
 # Currently three HALs (all AIDL, all "default"):
 #   android.hardware.vibrator   IVibrator + IVibratorManager, version 2
-#   android.hardware.sensors    ISensors, version 2 (empty sensor list)
+#   android.hardware.sensors    ISensors, host subscriptions and AIDL event FMQ
 #   android.hardware.thermal    IThermal, version 3 (empty temperatures)
 #
 # Why AIDL and not HIDL:

@@ -58,6 +58,7 @@
 #include <math.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <set>
 #include <cstdint>
@@ -68,6 +69,7 @@
 #include <vector>
 
 #include "HostDeviceTransport.h"
+#include "SensorSample.h"
 
 namespace {
 
@@ -172,57 +174,22 @@ class NoVibratorManager final : public BnVibratorManager {
     ScopedAStatus clearSessions() override { return unsupported(); }
 };
 
-// Sensors: A15's sensorservice only speaks the AIDL ISensors interface and
-// expects the HAL to push events into an FMQ ring; there is no poll() callback
-// like A10's HIDL HAL. The data source is the same host socket A10 used
-// (HostDeviceSocket, magic 0x41313053):
-//   1 = sensor list, 2 = activate, 3 = batch, 4 = poll, 5 = flush
-//
-// The wake-up bit is cleared in the reported list because this HAL does not
-// maintain a wake-lock event queue. Auto-rotate only needs the accelerometer,
-// which is a non-wake-up sensor.
-// Sensors: DISABLED at registration while the service-side crash below is open.
-// r136/r137 reported the real 23-sensor list from the host and initialize()
-// succeeded, but sensorservice then died in its event thread
-// (A9VM bdev crash sig=11 fault=0x0 pc=0x0) and the VM stayed on the boot
-// animation. Gating events on activate() did not help, so the fault is on the
-// framework side of the FMQ, not "unsolicited samples". Keep the empty list —
-// sensorless is a legal configuration and boots — until a tombstone/stack for
-// that sig=11 is available.
-class NoSensors final : public BnSensors {
-  public:
-    ScopedAStatus activate(int32_t, bool) override { return unsupported(); }
-    ScopedAStatus batch(int32_t, int64_t, int64_t) override { return unsupported(); }
-    ScopedAStatus configDirectReport(int32_t, int32_t, ISensors::RateLevel, int32_t* out) override {
-        *out = -1;
-        return ScopedAStatus::ok();
-    }
-    ScopedAStatus flush(int32_t) override { return unsupported(); }
-    ScopedAStatus getSensorsList(std::vector<SensorInfo>* out) override {
-        out->clear();
-        std::printf("a15_host_devices_hit=getSensorsList count=0\n");
-        std::fflush(stdout);
-        return ScopedAStatus::ok();
-    }
-    ScopedAStatus initialize(const MQDescriptor<Event, SynchronizedReadWrite>&,
-                             const MQDescriptor<int32_t, SynchronizedReadWrite>&,
-                             const std::shared_ptr<ISensorsCallback>&) override {
-        std::printf("a15_host_devices_hit=initialize\n");
-        std::fflush(stdout);
-        return ScopedAStatus::ok();
-    }
-    ScopedAStatus injectSensorData(const Event&) override { return unsupported(); }
-    ScopedAStatus registerDirectChannel(const ISensors::SharedMemInfo&, int32_t* out) override {
-        *out = -1;
-        return ScopedAStatus::ok();
-    }
-    ScopedAStatus setOperationMode(ISensors::OperationMode) override { return ScopedAStatus::ok(); }
-    ScopedAStatus unregisterDirectChannel(int32_t) override { return ScopedAStatus::ok(); }
-};
-
+// Only non-wake-up types with a defined host-to-AIDL conversion are exported.
+// The host controls per-instance policy; SensorService controls demand.
 class HostSensors final : public BnSensors {
+    using Queue = AidlMessageQueue<Event, SynchronizedReadWrite>;
   public:
     HostSensors() { load(); }
+
+    ~HostSensors() override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+            if (poll_) poll_->cancel();
+            ready_.notify_one();
+        }
+        if (worker_.joinable()) worker_.join();
+    }
 
     ScopedAStatus getSensorsList(std::vector<SensorInfo>* out) override {
         *out = sensors_;
@@ -234,75 +201,94 @@ class HostSensors final : public BnSensors {
     ScopedAStatus initialize(const MQDescriptor<Event, SynchronizedReadWrite>& eventQueue,
                              const MQDescriptor<int32_t, SynchronizedReadWrite>&,
                              const std::shared_ptr<ISensorsCallback>& callback) override {
-        if (running_) return ScopedAStatus::ok();
-        events_ = std::make_unique<AidlMessageQueue<Event, SynchronizedReadWrite>>(eventQueue, true);
-        if (!events_->isValid()) {
-            std::printf("a15_sensors_queue=invalid\n");
-            std::fflush(stdout);
-            events_.reset();
+        auto next = std::make_unique<Queue>(eventQueue, true);
+        if (!callback || !next->isValid() || !next->getEventFlagWord())
             return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (int32_t handle : enabled_) {
+            if (setEnabled(handle, false) != 0) return transportError();
         }
-        callback_ = callback;
-        running_ = true;
-        std::thread([this] { loop(); }).detach();
+        enabled_.clear();
+        seen_.clear();
+        ++generation_;
+        events_ = std::move(next);
+        if (!worker_.joinable()) worker_ = std::thread([this] { loop(); });
         std::printf("a15_sensors_initialize=ok count=%zu\n", sensors_.size());
         std::fflush(stdout);
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus activate(int32_t handle, bool enabled) override {
-        HostDeviceSocket socket("sensors", 0x41313053, 2);
-        int32_t value = 0;
-        if (!socket.valid() || !socket.put(handle) || !socket.put(enabled ? 1u : 0u) ||
-                !socket.get(&value)) return ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
-        if (value == 0) {
-            std::lock_guard<std::mutex> guard(enabledMutex_);
-            if (enabled) enabled_.insert(handle); else enabled_.erase(handle);
-            std::printf("a15_sensors_activate=%d enabled=%zu\n", handle, enabled_.size());
-            std::fflush(stdout);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!known(handle) || !events_) return status(-22);
+        if (enabled == (enabled_.count(handle) != 0)) return ScopedAStatus::ok();
+        int result = setEnabled(handle, enabled);
+        if (result != 0) return status(result);
+        if (enabled) {
+            enabled_.insert(handle);
+            ready_.notify_one();
+        } else {
+            enabled_.erase(handle);
         }
-        return status(value);
+        std::printf("a15_sensors_activate=%d active=%d enabled=%zu\n", handle, enabled, enabled_.size());
+        std::fflush(stdout);
+        return ScopedAStatus::ok();
     }
 
     ScopedAStatus batch(int32_t handle, int64_t samplingPeriodNs, int64_t maxReportLatencyNs) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!known(handle) || samplingPeriodNs < 0 || maxReportLatencyNs < 0) return status(-22);
         HostDeviceSocket socket("sensors", 0x41313053, 3);
         int32_t value = 0;
-        if (!socket.valid() || !socket.put(handle) ||
-                !socket.put64(static_cast<uint64_t>(samplingPeriodNs)) ||
-                !socket.put64(static_cast<uint64_t>(maxReportLatencyNs)) ||
-                !socket.get(&value)) return ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
+        if (!socket.valid() || !socket.put(handle) || !socket.put64(samplingPeriodNs) ||
+                !socket.put64(maxReportLatencyNs) || !socket.get(&value)) return transportError();
         return status(value);
     }
 
     ScopedAStatus flush(int32_t handle) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!enabled_.count(handle)) return status(-22);
         HostDeviceSocket socket("sensors", 0x41313053, 5);
         int32_t value = 0;
-        if (!socket.valid() || !socket.put(handle) || !socket.get(&value))
-            return ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
+        if (!socket.valid() || !socket.put(handle) || !socket.get(&value)) return transportError();
         return status(value);
     }
 
     ScopedAStatus setOperationMode(ISensors::OperationMode mode) override {
-        return mode == ISensors::OperationMode::NORMAL
-                ? ScopedAStatus::ok()
-                : ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+        return mode == ISensors::OperationMode::NORMAL ? ScopedAStatus::ok() : unsupported();
     }
-    ScopedAStatus injectSensorData(const Event&) override {
-        return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
-    }
+    ScopedAStatus injectSensorData(const Event&) override { return unsupported(); }
     ScopedAStatus configDirectReport(int32_t, int32_t, ISensors::RateLevel, int32_t* out) override {
         *out = -1;
-        return ScopedAStatus::ok();
+        return unsupported();
     }
     ScopedAStatus registerDirectChannel(const ISensors::SharedMemInfo&, int32_t* out) override {
         *out = -1;
-        return ScopedAStatus::ok();
+        return unsupported();
     }
-    ScopedAStatus unregisterDirectChannel(int32_t) override { return ScopedAStatus::ok(); }
+    ScopedAStatus unregisterDirectChannel(int32_t) override { return unsupported(); }
 
   private:
+    static ScopedAStatus transportError() {
+        return ScopedAStatus::fromExceptionCode(EX_TRANSACTION_FAILED);
+    }
+
+    bool known(int32_t handle, int32_t type = 0) const {
+        for (const auto& info : sensors_)
+            if (info.sensorHandle == handle) return type == 0 || static_cast<int32_t>(info.type) == type;
+        return false;
+    }
+
+    static int32_t setEnabled(int32_t handle, bool enabled) {
+        HostDeviceSocket socket("sensors", 0x41313053, 2);
+        int32_t result = 0;
+        return socket.valid() && socket.put(handle) && socket.put(enabled) && socket.get(&result)
+                ? result : -5;
+    }
+
     static ScopedAStatus status(int32_t value) {
         if (value == 0) return ScopedAStatus::ok();
+        if (value == -5) return transportError();
         if (value == -13) return ScopedAStatus::fromExceptionCode(EX_SECURITY);
         if (value == -22) return ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         return ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
@@ -344,112 +330,123 @@ class HostSensors final : public BnSensors {
             info.flags = flags & ~1;  // SENSOR_FLAG_WAKE_UP
             info.fifoReservedEventCount = 0;
             info.fifoMaxEventCount = 0;
-            // Read-only dump of the exact SensorInfo the framework is about to
-            // receive. sensorservice aborts with pc=0 as soon as the list is
-            // non-empty, so the field values are part of the measurement: a
-            // min/max delay pair that violates the HAL contract, a bogus type or
-            // a stray flag bit is visible here without another build. This line
-            // never changes what is sent over the socket or the binder.
-            std::printf("a15_sensors_item handle=%d type=%d flags=0x%x min=%d max=%d range=%g res=%g power=%g string=%s name=%s\n",
-                        info.sensorHandle, static_cast<int>(info.type), static_cast<unsigned>(info.flags),
-                        info.minDelayUs, info.maxDelayUs, info.maxRange, info.resolution, info.power,
-                        info.typeAsString.c_str(), info.name.c_str());
-            // A15 only exposes the accelerometer for now. Rationale: the
-            // framework aborts (pc=0, x8=0 -> a virtual call through a zero
-            // slot) as soon as getSensorsList returns the whole 23-sensor host
-            // list, while an empty list boots. The event/socket translation is
-            // byte-for-byte the A10 one (the item dump above proves the field
-            // order matches HostSensorBridge), so the failure is on the
-            // framework side of the AIDL contract, not in this parser.
-            // Bisection: one sensor, the only one auto-rotate needs. If this
-            // boots, the trigger is some entry of the full list; if it still
-            // aborts, the trigger is "any non-empty list" and the AIDL/FMQ
-            // contract is next.
-            constexpr int32_t kAccelerometer = 1;  // SENSOR_TYPE_ACCELEROMETER
-            if (static_cast<int32_t>(info.type) != kAccelerometer) continue;
+            const auto format = a15sensors::format(type);
+            if (format == a15sensors::Format::Invalid || format == a15sensors::Format::Flush ||
+                info.sensorHandle <= 0 || known(info.sensorHandle) || (flags & 1)) continue;
             sensors_.push_back(std::move(info));
         }
         std::printf("a15_sensors_list=count=%zu\n", sensors_.size());
         std::fflush(stdout);
     }
 
-    void loop() {
-        while (running_) {
-            {
-                std::lock_guard<std::mutex> guard(enabledMutex_);
-                if (enabled_.empty()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                    continue;
-                }
-            }
-            HostDeviceSocket socket("sensors", 0x41313053, 4, true);
-            int32_t count = 0;
-            if (!socket.valid() || !socket.put(16) || !socket.get(&count) || count <= 0 || count > 16) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                continue;
-            }
-            for (int32_t index = 0; index < count && running_; ++index) {
-                Event event;
-                int64_t timestamp = 0;
-                int32_t handle = 0, type = 0, accuracy = 0, values = 0;
-                float data[16] = {};
-                if (!socket.get64(&timestamp) || !socket.get(&handle) || !socket.get(&type) ||
-                        !socket.get(&accuracy) || !socket.get(&values) || values < 0 || values > 16)
-                    break;
-                for (int32_t value = 0; value < values; ++value)
-                    if (!socket.getFloat(&data[value])) break;
-                if (handle >= 0) {
-                    std::lock_guard<std::mutex> guard(enabledMutex_);
-                    if (!enabled_.count(handle)) continue;
-                }
-                event.timestamp = timestamp;
-                event.sensorHandle = handle;
-                event.sensorType = static_cast<decltype(event.sensorType)>(type);
-                fill(event, type, accuracy, data, values);
-                if (events_ && !events_->writeBlocking(&event, 1)) {
-                    std::printf("a15_sensors_write=failed\n");
-                    std::fflush(stdout);
-                } else if (!reported_.exchange(true)) {
-                    std::printf("a15_sensors_first_event handle=%d type=%d\n", handle, type);
-                    std::fflush(stdout);
-                }
-            }
-        }
-    }
-
-    static void fill(Event& event, int32_t type, int32_t accuracy, const float* data, int32_t count) {
+    static Event convert(const a15sensors::Sample& sample) {
         using Payload = Event::EventPayload;
-        switch (type) {
-            case 0: {  // META_DATA
-                typename Payload::MetaData meta;
+        using a15sensors::Format;
+        Event event{};
+        event.timestamp = sample.timestamp;
+        event.sensorHandle = sample.handle;
+        event.sensorType = static_cast<decltype(event.sensorType)>(sample.type);
+        const auto* data = sample.values;
+        switch (a15sensors::format(sample.type)) {
+            case Format::Flush: {
+                Payload::MetaData meta{};
                 meta.what = Payload::MetaData::MetaDataEventType::META_DATA_FLUSH_COMPLETE;
                 event.payload.set<Payload::Tag::meta>(meta);
                 break;
             }
-            case 1: case 2: case 3: case 4: case 9: case 10: {
-                typename Payload::Vec3 vec{};
-                vec.x = count > 0 ? data[0] : 0.0f;
-                vec.y = count > 1 ? data[1] : 0.0f;
-                vec.z = count > 2 ? data[2] : 0.0f;
-                vec.status = static_cast<decltype(vec.status)>(accuracy);
+            case Format::Vec3: {
+                Payload::Vec3 vec{};
+                vec.x = data[0]; vec.y = data[1]; vec.z = data[2];
+                vec.status = static_cast<decltype(vec.status)>(sample.accuracy);
                 event.payload.set<Payload::Tag::vec3>(vec);
                 break;
             }
-            default:
-                event.payload.set<Payload::Tag::scalar>(count > 0 ? data[0] : 0.0f);
+            case Format::Vec4: {
+                Payload::Vec4 vec{};
+                vec.x = data[0]; vec.y = data[1]; vec.z = data[2]; vec.w = data[3];
+                event.payload.set<Payload::Tag::vec4>(vec);
                 break;
+            }
+            case Format::Rotation: {
+                Payload::Data rotation{};
+                for (int i = 0; i < 5; ++i) rotation.values[i] = data[i];
+                event.payload.set<Payload::Tag::data>(rotation);
+                break;
+            }
+            case Format::Uncalibrated: {
+                Payload::Uncal vec{};
+                vec.x = data[0]; vec.y = data[1]; vec.z = data[2];
+                vec.xBias = data[3]; vec.yBias = data[4]; vec.zBias = data[5];
+                event.payload.set<Payload::Tag::uncal>(vec);
+                break;
+            }
+            case Format::Steps:
+                event.payload.set<Payload::Tag::stepCount>(static_cast<int64_t>(data[0]));
+                break;
+            case Format::Scalar:
+                event.payload.set<Payload::Tag::scalar>(data[0]);
+                break;
+            case Format::Invalid: break;  // rejected before conversion
+        }
+        return event;
+    }
+
+    void publish(const a15sensors::Sample& sample, uint64_t generation) {
+        if (!sample.valid() || !known(sample.handle, sample.type)) return;
+        Event event = convert(sample);
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!stopping_ && generation == generation_ && enabled_.count(sample.handle)) {
+            // ISensors names the consumer notification first, producer wake-up second.
+            if (events_->writeBlocking(&event, 1, ISensors::EVENT_QUEUE_FLAG_BITS_EVENTS_READ,
+                    ISensors::EVENT_QUEUE_FLAG_BITS_READ_AND_PROCESS, 20000000LL)) {
+                if (seen_.insert(sample.type).second) {
+                    std::printf("a15_sensors_first_event handle=%d type=%d\n", sample.handle, sample.type);
+                    std::fflush(stdout);
+                }
+                return;
+            }
+            // Leave room for deactivation and reinitialization while the FMQ is full.
+            ready_.wait_for(lock, std::chrono::milliseconds(2));
+        }
+    }
+
+    void loop() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!stopping_) {
+            ready_.wait(lock, [this] { return stopping_ || !enabled_.empty(); });
+            if (stopping_) break;
+            HostDeviceSocket socket("sensors", 0x41313053, 4, true);
+            poll_ = &socket;
+            bool received = false;
+            while (!stopping_ && !enabled_.empty()) {
+                const auto generation = generation_;
+                lock.unlock();
+                int32_t count = 0;
+                bool ok = socket.valid() && socket.put(16) && socket.get(&count) && count > 0 && count <= 16;
+                for (int32_t i = 0; ok && i < count; ++i) {
+                    a15sensors::Sample sample;
+                    ok = sample.read(socket);
+                    if (ok) publish(sample, generation);
+                }
+                lock.lock();
+                if (!ok) break;
+                received = true;
+            }
+            poll_ = nullptr;
+            // Older hosts close the connection after each successful poll.
+            if (!received && !stopping_) ready_.wait_for(lock, std::chrono::milliseconds(100));
         }
     }
 
     std::vector<SensorInfo> sensors_;
-    std::unique_ptr<AidlMessageQueue<Event, SynchronizedReadWrite>> events_;
-    std::shared_ptr<ISensorsCallback> callback_;
-    std::atomic<bool> running_{false};
-    // Sensors only report after activate(): pushing samples for inactive handles
-    // made the framework's event thread call through a null pointer (r136).
-    std::mutex enabledMutex_;
-    std::set<int32_t> enabled_;
-    std::atomic<bool> reported_{false};
+    std::unique_ptr<Queue> events_;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::set<int32_t> enabled_, seen_;
+    uint64_t generation_ = 0;
+    bool stopping_ = false;
+    HostDeviceSocket* poll_ = nullptr;
+    std::thread worker_;
 };
 
 // Thermal: the last HAL HardwarePropertiesManagerService needs before
@@ -571,7 +568,7 @@ int main() {
     // Sensors is a separate HAL name; its failure must not suppress the vibrator
     // marker, because the host destroys this process when host_devices_ready
     // does not appear within five seconds.
-    int sensors = registerOne(ndk::SharedRefBase::make<NoSensors>(), "default",
+    int sensors = registerOne(ndk::SharedRefBase::make<HostSensors>(), "default",
                               ISensors::descriptor);
     // Thermal is what StartHardwarePropertiesManagerService blocks on; its
     // failure must be visible in the log but must not suppress the vibrator /
